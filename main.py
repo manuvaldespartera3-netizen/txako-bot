@@ -84,8 +84,8 @@ async def transcribe_voice(bot, file_id: str) -> str | None:
         nombres = await asyncio.to_thread(sheets.get_names_hint)
         pista = f"Tutoría 1A. Gramática 15 de mayo. {nombres}" if nombres else ""
 
-        def llamar(con_pista: bool):
-            datos = {"model": "whisper-large-v3", "language": "es", "temperature": "0"}
+        def llamar(con_pista: bool, modelo: str = "whisper-large-v3"):
+            datos = {"model": modelo, "language": "es", "temperature": "0"}
             if con_pista and pista:
                 datos["prompt"] = pista
             r = requests.post(
@@ -101,6 +101,7 @@ async def transcribe_voice(bot, file_id: str) -> str | None:
         res = await asyncio.gather(
             asyncio.to_thread(llamar, True),
             asyncio.to_thread(llamar, False),
+            asyncio.to_thread(llamar, False, "whisper-large-v3-turbo"),
             return_exceptions=True,
         )
         textos = []
