@@ -1,7 +1,7 @@
 """
 Bot Maestro — Txako
 """
-import asyncio, logging
+import asyncio, logging, re
 from datetime import datetime
 import pytz
 
@@ -17,9 +17,10 @@ import gemini
 
 import config, db, router
 from agents import tutoria, ef, recordatorios, racing, gastos, calculin, blasa
-from agents.tutoria import pending_grades
+from agents.tutoria import pending_batch
 from agents.gastos import pending_expenses
 from agents.tiempo import obtener_tiempo, formato_mensaje, get_ciudad, set_ciudad
+from integrations import sheets
 
 logging.basicConfig(
     format='%(asctime)s - %(levelname)s - %(message)s',
@@ -27,6 +28,26 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 TZ = pytz.timezone('Europe/Madrid')
+
+CANAL_NOMBRES = [
+    ('blasa', 'blasa'), ('manirrota', 'gastos'),
+    ('pitagorín', 'calculin'), ('pitagorin', 'calculin'),
+    ('racing', 'racing'), ('tutoría', 'tutoria'), ('tutoria', 'tutoria'),
+]
+
+def detectar_canal(texto: str, incluir_ef: bool = False):
+    """Si el mensaje empieza por el nombre de un canal ('tutoría, ...'), devuelve (canal, resto)."""
+    limpio = texto.lstrip(' ¡¿!,.:;-')
+    bajo = limpio.lower()
+    nombres = CANAL_NOMBRES + ([('ef,', 'ef'), ('ef:', 'ef')] if incluir_ef else [])
+    for nombre, dom in nombres:
+        if bajo.startswith(nombre):
+            return dom, limpio[len(nombre):].lstrip(' ,.:;-!').strip()
+    return None, texto
+
+def parece_tanda_de_notas(texto: str) -> bool:
+    """4 o más números seguidos de nombres: casi seguro son notas de tutoría."""
+    return len(re.findall(r'\d+(?:[.,]\d+)?', texto)) >= 4
 
 async def send_to_channel(bot, domain: str, text: str, fallback_chat_id: int = None):
     chat_id = config.CANALES.get(domain, 0)
@@ -43,55 +64,38 @@ async def send_to_channel(bot, domain: str, text: str, fallback_chat_id: int = N
             logger.error(f"Error enviando mensaje: {e}")
 
 async def transcribe_voice(bot, file_id: str) -> str | None:
-    import requests, os, base64
+    import requests, os
     try:
         file = await bot.get_file(file_id)
-        file_bytes = await file.download_as_bytearray()
-
+        file_bytes = bytes(await file.download_as_bytearray())
         groq_key = os.environ.get('GROQ_API_KEY', '')
-        if groq_key:
-            try:
-                response = requests.post(
-                    "https://api.groq.com/openai/v1/audio/transcriptions",
-                    headers={"Authorization": f"Bearer {groq_key}"},
-                    files={"file": ("audio.ogg", bytes(file_bytes), "audio/ogg")},
-                    data={"model": "whisper-large-v3", "language": "es"},
-                    timeout=30
-                )
-                data = response.json()
-                if "text" in data:
-                    return data["text"].strip()
-            except Exception as e:
-                logger.warning(f"Groq falló, usando Anthropic: {e}")
+        if not groq_key:
+            logger.error("Falta GROQ_API_KEY")
+            return None
 
-        anthropic_key = os.environ.get('ANTHROPIC_API_KEY', '')
-        if anthropic_key:
-            import anthropic
-            client = anthropic.Anthropic(api_key=anthropic_key)
-            audio_b64 = base64.standard_b64encode(bytes(file_bytes)).decode('utf-8')
-            message = client.messages.create(
-                model="claude-opus-4-5",
-                max_tokens=1024,
-                messages=[{
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "document",
-                            "source": {
-                                "type": "base64",
-                                "media_type": "audio/ogg",
-                                "data": audio_b64
-                            }
-                        },
-                        {
-                            "type": "text",
-                            "text": "Transcribe exactamente lo que dice este audio en español. Solo el texto, sin explicaciones."
-                        }
-                    ]
-                }]
+        # Los nombres de los alumnos ayudan a Whisper a escucharlos bien
+        nombres = await asyncio.to_thread(sheets.get_names_hint)
+        pista = f"Tutoría 1A. Gramática 15 de mayo. {nombres}" if nombres else ""
+
+        def llamar(con_pista: bool):
+            datos = {"model": "whisper-large-v3", "language": "es", "temperature": "0"}
+            if con_pista and pista:
+                datos["prompt"] = pista
+            r = requests.post(
+                "https://api.groq.com/openai/v1/audio/transcriptions",
+                headers={"Authorization": f"Bearer {groq_key}"},
+                files={"file": ("audio.ogg", file_bytes, "audio/ogg")},
+                data=datos, timeout=60
             )
-            return message.content[0].text.strip()
+            return r.json()
 
+        data = await asyncio.to_thread(llamar, True)
+        if "text" not in data:
+            logger.warning(f"Groq con pista falló: {data}")
+            data = await asyncio.to_thread(llamar, False)
+        if "text" in data:
+            return data["text"].strip()
+        logger.error(f"Groq no transcribió: {data}")
         return None
     except Exception as e:
         logger.error(f"Error transcribiendo voz: {e}")
@@ -104,7 +108,6 @@ PALABRAS_TIEMPO = [
 ]
 
 def detectar_pregunta_tiempo(texto: str):
-    import re
     texto_lower = texto.lower()
     if not any(p in texto_lower for p in PALABRAS_TIEMPO):
         return False, None
@@ -148,6 +151,11 @@ async def cmd_setup(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"{emoji} *Canal {domain.upper()} configurado*", parse_mode='Markdown')
     logger.info(f"Canal configurado: {domain} → {chat_id}")
 
+async def cmd_hoja(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Comprueba la conexión con la hoja de notas y qué ve el bot."""
+    texto = await asyncio.to_thread(sheets.resumen_hoja)
+    await update.message.reply_text(texto)
+
 async def cmd_hoy(update: Update, context: ContextTypes.DEFAULT_TYPE):
     from agents.gastos import resumen_hoy
     response = resumen_hoy()
@@ -155,15 +163,13 @@ async def cmd_hoy(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
-    from agents.gastos import pending_expenses
-    from agents.tutoria import pending_grades
     limpiados = []
     if chat_id in pending_expenses:
         del pending_expenses[chat_id]
         limpiados.append("gasto")
-    if chat_id in pending_grades:
-        del pending_grades[chat_id]
-        limpiados.append("nota")
+    if chat_id in pending_batch:
+        del pending_batch[chat_id]
+        limpiados.append("notas")
     if limpiados:
         await update.message.reply_text(f"Reset hecho. Limpiado: {', '.join(limpiados)}.")
     else:
@@ -208,39 +214,24 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     canal_tutoria = config.CANALES.get('tutoria', 0)
     es_chat_maestro = update.effective_chat.id == config.MY_CHAT_ID
-    es_canal_tutoria = canal_tutoria and update.effective_chat.id == canal_tutoria
+    es_canal_tutoria = bool(canal_tutoria) and update.effective_chat.id == canal_tutoria
 
     if not es_chat_maestro and not es_canal_tutoria:
         return
 
-    # Si el mensaje viene del canal de tutoría — solo procesar confirmaciones
-    if es_canal_tutoria:
-        chat_id = config.MY_CHAT_ID
-        from agents.tutoria import pending_grades, pending_batch, pending_new_col
-        hay_pendiente = (
-            chat_id in pending_grades or
-            chat_id in pending_batch or
-            chat_id in pending_new_col
-        )
-        if hay_pendiente:
-            response = await tutoria.handle(update.message.text, chat_id)
-            await send_to_channel(context.bot, 'tutoria', response, update.effective_chat.id)
-        return
-
-    # Desde aquí — chat maestro
     text = update.message.text
-    chat_id = update.effective_chat.id
 
-    from agents.tutoria import pending_grades, pending_batch, pending_new_col
-    hay_pendiente_tutoria = (
-        chat_id in pending_grades or
-        chat_id in pending_batch or
-        chat_id in pending_new_col
-    )
-    if hay_pendiente_tutoria:
-        response = await tutoria.handle(text, chat_id)
+    # Un "sí" / "no" para notas pendientes vale tanto en el chat maestro como en TUTORIA
+    if config.MY_CHAT_ID in pending_batch and tutoria.es_confirmacion(text):
+        response = await tutoria.handle(text, config.MY_CHAT_ID)
         await send_to_channel(context.bot, 'tutoria', response, update.effective_chat.id)
         return
+
+    # El grupo TUTORIA solo sirve para confirmar
+    if es_canal_tutoria:
+        return
+
+    chat_id = update.effective_chat.id
 
     if chat_id in pending_expenses:
         response = await gastos.handle(text, chat_id)
@@ -249,27 +240,19 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await context.bot.send_chat_action(chat_id, 'typing')
 
-    es_tiempo, ciudad_mencionada = detectar_pregunta_tiempo(text)
-    if es_tiempo:
-        ciudad = ciudad_mencionada if ciudad_mencionada else get_ciudad()
-        msg = formato_mensaje(ciudad)
-        await update.message.reply_text(msg, parse_mode='Markdown')
-        return
+    domain, clean_text = detectar_canal(text, incluir_ef=True)
+
+    if not domain:
+        es_tiempo, ciudad_mencionada = detectar_pregunta_tiempo(text)
+        if es_tiempo:
+            ciudad = ciudad_mencionada if ciudad_mencionada else get_ciudad()
+            msg = formato_mensaje(ciudad)
+            await update.message.reply_text(msg, parse_mode='Markdown')
+            return
 
     text_lower_check = text.lower().strip()
-    domain = None
-    clean_text = text
-    canal_nombres = [
-        ('blasa', 'blasa'), ('manirrota', 'gastos'),
-        ('pitagorín', 'calculin'), ('pitagorin', 'calculin'),
-        ('ef,', 'ef'), ('ef:', 'ef'),
-        ('racing', 'racing'), ('tutoría', 'tutoria'), ('tutoria', 'tutoria'),
-    ]
-    for nombre, dom in canal_nombres:
-        if text_lower_check.startswith(nombre):
-            domain = dom
-            clean_text = text[len(nombre):].lstrip(',:').strip()
-            break
+    if not domain and parece_tanda_de_notas(text):
+        domain = 'tutoria'
     if not domain:
         blasa_triggers = ['recuérdame','recuerda','recuerdame','avísame','avisame',
                           'recordatorio','no me olvide','que no se me olvide',
@@ -318,13 +301,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Escuche: {transcription}")
     chat_id = update.effective_chat.id
 
-    from agents.tutoria import pending_grades, pending_batch, pending_new_col
-    hay_pendiente_tutoria = (
-        chat_id in pending_grades or
-        chat_id in pending_batch or
-        chat_id in pending_new_col
-    )
-    if hay_pendiente_tutoria:
+    if chat_id in pending_batch and tutoria.es_confirmacion(transcription):
         response = await tutoria.handle(transcription, chat_id, is_voice=True)
         await send_to_channel(context.bot, 'tutoria', response, chat_id)
         return
@@ -334,26 +311,18 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_to_channel(context.bot, 'gastos', response, chat_id)
         return
 
-    es_tiempo, ciudad_mencionada = detectar_pregunta_tiempo(transcription)
-    if es_tiempo:
-        ciudad = ciudad_mencionada if ciudad_mencionada else get_ciudad()
-        msg = formato_mensaje(ciudad)
-        await update.message.reply_text(msg, parse_mode='Markdown')
-        return
+    domain, clean_trans = detectar_canal(transcription)
 
-    trans_lower = transcription.lower().strip()
-    domain = None
-    clean_trans = transcription
-    canal_nombres = [
-        ('blasa', 'blasa'), ('manirrota', 'gastos'),
-        ('pitagorín', 'calculin'), ('pitagorin', 'calculin'),
-        ('racing', 'racing'), ('tutoría', 'tutoria'), ('tutoria', 'tutoria'),
-    ]
-    for nombre, dom in canal_nombres:
-        if trans_lower.startswith(nombre):
-            domain = dom
-            clean_trans = transcription[len(nombre):].lstrip(',:').strip()
-            break
+    if not domain:
+        es_tiempo, ciudad_mencionada = detectar_pregunta_tiempo(transcription)
+        if es_tiempo:
+            ciudad = ciudad_mencionada if ciudad_mencionada else get_ciudad()
+            msg = formato_mensaje(ciudad)
+            await update.message.reply_text(msg, parse_mode='Markdown')
+            return
+
+    if not domain and parece_tanda_de_notas(transcription):
+        domain = 'tutoria'
     if not domain:
         domain = await router.classify(transcription)
     transcription = clean_trans
@@ -437,6 +406,7 @@ def main():
     app.add_handler(CommandHandler('setup', cmd_setup))
     app.add_handler(CommandHandler('canales', cmd_canales))
     app.add_handler(CommandHandler('reset', cmd_reset))
+    app.add_handler(CommandHandler('hoja', cmd_hoja))
     app.add_handler(CommandHandler('hoy', cmd_hoy))
     app.add_handler(CommandHandler('tiempo', cmd_tiempo))
     app.add_handler(CommandHandler('ciudad', cmd_ciudad))
