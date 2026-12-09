@@ -38,6 +38,14 @@ async def handle(text: str, chat_id: int, is_voice: bool = False) -> str:
         del pending_batch[chat_id]
         return "❌ Cancelado."
 
+    # Notas ya entendidas, pero faltaba el nombre de la prueba: la respuesta es la prueba
+    if chat_id in pending_batch and pending_batch[chat_id]['prueba'] is None:
+        if len(re.findall(r'\d+(?:[.,]\d+)?', text)) < 3:   # no es una tanda nueva
+            palabras = re.findall(r'[^\W_]+', text)
+            if 0 < len(palabras) <= 8:
+                pending_batch[chat_id]['prueba'] = text.strip(' .,;:-¡!¿?').upper()
+                return resumen_pendiente(chat_id)
+
     low = text.lower()
     if 'informe' in low or 'familia' in low:
         prompt = SYSTEM + f"\n\nGenera un informe de tutoría profesional y cercano para la familia. Máximo 200 palabras.\n\nTxako dice: {text}"
@@ -75,10 +83,6 @@ def preparar_notas(text: str, chat_id: int) -> str | None:
         return None
     if res.get('error'):
         return f"⚠️ {res['error']}"
-    if not res['prueba']:
-        return "No he oído el nombre de la prueba. Empieza así: tutoría, gramática 15 de mayo, Martín 7..."
-
-    prueba = res['prueba'].upper()
     notas = res['notas']
     if not notas:
         extra = ""
@@ -86,23 +90,43 @@ def preparar_notas(text: str, chat_id: int) -> str | None:
             extra = "\n\nNo reconozco: " + ", ".join(res['no_encontrados'])
         return f"No he reconocido ningún alumno de {tab}.{extra}\n\nPrueba otra vez, hablando un poco más despacio."
 
-    col_idx, _ = sheets.find_test_col(headers, prueba)
-
-    lineas = [f"📋 {prueba} → {tab}", ""]
-    lineas += [f"• {n['name']}: {n['grade']}" for n in notas]
+    avisos = []
     if res['por_orden']:
-        lineas.append("\nℹ️ No he oído nombres: he asignado las notas por orden de lista. Compruébalo.")
+        avisos.append("ℹ️ No he oído nombres: he asignado las notas por orden de lista. Compruébalo.")
     if res['ambiguos']:
-        lineas.append("\n⚠️ Varios alumnos posibles (no se guardan): " + "; ".join(res['ambiguos']))
+        avisos.append("⚠️ Varios alumnos posibles (no se guardan): " + "; ".join(res['ambiguos']))
     if res['no_encontrados']:
-        lineas.append("\n⚠️ No encontrados (no se guardan): " + ", ".join(res['no_encontrados']))
+        avisos.append("⚠️ No encontrados (no se guardan): " + ", ".join(res['no_encontrados']))
     if res['raras']:
-        lineas.append("\n⚠️ Nota rara (no se guarda): " + ", ".join(res['raras']))
-    if col_idx is None:
-        lineas.append("\n🆕 La columna es nueva: se creará sola.")
-    lineas.append(f"\n{len(notas)} notas. ¿Lo guardo? sí o no")
+        avisos.append("⚠️ Nota rara (no se guarda): " + ", ".join(res['raras']))
 
-    pending_batch[chat_id] = {'tab': tab, 'prueba': prueba, 'notas': notas}
+    pending_batch[chat_id] = {
+        'tab': tab, 'headers': headers, 'notas': notas, 'avisos': avisos,
+        'prueba': res['prueba'].upper() if res['prueba'] else None,
+    }
+    return resumen_pendiente(chat_id)
+
+
+def resumen_pendiente(chat_id: int) -> str:
+    """Texto de confirmación de las notas pendientes (o pide la prueba si falta)."""
+    p = pending_batch[chat_id]
+    notas = p['notas']
+    lineas = []
+    if p['prueba'] is None:
+        lineas.append(f"📋 {p['tab']}\n")
+    else:
+        lineas.append(f"📋 {p['prueba']} → {p['tab']}\n")
+    lineas += [f"• {n['name']}: {n['grade']}" for n in notas]
+    for a in p['avisos']:
+        lineas.append("\n" + a)
+    if p['prueba'] is None:
+        lineas.append(f"\n❓ No he oído el nombre de la prueba. Dime solo cuál es y la fecha, "
+                      f"por ejemplo: gramática 15 de diciembre.")
+    else:
+        col_idx, _ = sheets.find_test_col(p['headers'], p['prueba'])
+        if col_idx is None:
+            lineas.append("\n🆕 La columna es nueva: se creará sola.")
+        lineas.append(f"\n{len(notas)} notas. ¿Lo guardo? sí o no")
     return '\n'.join(lineas)
 
 
@@ -110,6 +134,8 @@ async def confirm_batch(chat_id: int) -> str:
     p = pending_batch.get(chat_id)
     if not p:
         return "No hay notas pendientes."
+    if p['prueba'] is None:
+        return "Antes dime el nombre de la prueba y la fecha, por ejemplo: gramática 15 de diciembre."
     n = await asyncio.to_thread(sheets.guardar_notas, p['tab'], p['prueba'], p['notas'])
     if n is None:
         return "❌ No he podido guardar en la hoja. Dime «sí» otra vez para reintentar, o «no» para cancelar."
