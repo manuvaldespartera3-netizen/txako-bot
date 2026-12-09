@@ -166,9 +166,12 @@ def parse_notas(texto: str, alumnos: list[dict]) -> dict | None:
             if t[0].isdigit() or norm(t) in todos_los_tokens:
                 fin = i - 1
                 break
-    if fin is None or fin < 0:
+    if fin is None:
         return None
-    prueba = texto[toks[0][1]:toks[fin][2]].strip(' .,;:-¡!¿?')
+    if fin < 0:  # empieza directamente por los alumnos: falta el nombre de la prueba
+        prueba = ''
+    else:
+        prueba = texto[toks[0][1]:toks[fin][2]].strip(' .,;:-¡!¿?')
     resto = toks[fin + 1:]
 
     # 2) Trozos "palabras... número"
@@ -207,7 +210,7 @@ def parse_notas(texto: str, alumnos: list[dict]) -> dict | None:
                 no_encontrados.append(f"{' '.join(palabras)} ({nota})")
 
     # ¿parece de verdad una tanda de notas?
-    if not notas and not por_orden and not (fin and len(segmentos) >= 2):
+    if not notas and not por_orden and len(segmentos) < 2:
         return None
     return {
         'prueba': prueba, 'notas': list(notas.values()), 'por_orden': por_orden,
