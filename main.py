@@ -84,38 +84,42 @@ async def transcribe_voice(bot, file_id: str) -> str | None:
         nombres = await asyncio.to_thread(sheets.get_names_hint)
         pista = f"Tutoría 1A. Gramática 15 de mayo. {nombres}" if nombres else ""
 
-        def llamar(con_pista: bool, modelo: str = "whisper-large-v3"):
-            datos = {"model": modelo, "language": "es", "temperature": "0"}
+        def llamar(audio: bytes, con_pista: bool):
+            datos = {"model": "whisper-large-v3", "language": "es", "temperature": "0"}
             if con_pista and pista:
                 datos["prompt"] = pista
             r = requests.post(
                 "https://api.groq.com/openai/v1/audio/transcriptions",
                 headers={"Authorization": f"Bearer {groq_key}"},
-                files={"file": ("audio.ogg", file_bytes, "audio/ogg")},
+                files={"file": ("audio.ogg", audio, "audio/ogg")},
                 data=datos, timeout=60
             )
             return r.json()
 
-        # Whisper con pista a veces se salta el principio del audio.
-        # Transcribimos con y sin pista y nos quedamos con el texto más completo.
-        res = await asyncio.gather(
-            asyncio.to_thread(llamar, True),
-            asyncio.to_thread(llamar, False),
-            asyncio.to_thread(llamar, False, "whisper-large-v3-turbo"),
-            return_exceptions=True,
-        )
+        # Whisper se salta partes de los audios largos: lo partimos en trozos
+        # de ~18 s, transcribimos cada uno y unimos los textos.
+        from audio_split import partir_ogg
+        trozos = partir_ogg(file_bytes)
+        logger.info(f"Audio partido en {len(trozos)} trozos")
+
+        def transcribir_trozo(trozo: bytes):
+            for con_pista in (True, False):
+                try:
+                    d = llamar(trozo, con_pista)
+                    if "text" in d:
+                        return d["text"].strip()
+                    logger.warning(f"Groq falló (pista={con_pista}): {d}")
+                except Exception as e:
+                    logger.warning(f"Groq error (pista={con_pista}): {e}")
+            return None
+
         textos = []
-        for d in res:
-            if isinstance(d, dict) and "text" in d:
-                textos.append(d["text"].strip())
-            else:
-                logger.warning(f"Groq falló: {d}")
+        for t in trozos:
+            r = await asyncio.to_thread(transcribir_trozo, t)
+            if r:
+                textos.append(r)
         if textos:
-            def puntos(t):
-                return (len(re.findall(r"\d+", t)), len(t.split()))
-            mejor = max(textos, key=puntos)
-            logger.info(f"Transcripciones: {[puntos(t) for t in textos]}")
-            return mejor
+            return " ".join(textos)
         data = {"error": "sin texto"}
         logger.error(f"Groq no transcribió: {data}")
         return None
