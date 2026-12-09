@@ -49,6 +49,13 @@ def parece_tanda_de_notas(texto: str) -> bool:
     """4 o más números seguidos de nombres: casi seguro son notas de tutoría."""
     return len(re.findall(r'\d+(?:[.,]\d+)?', texto)) >= 4
 
+def es_grupo_tutoria(update: Update) -> bool:
+    """¿El mensaje viene del grupo TUTORIA y lo ha escrito Txako?"""
+    canal = config.CANALES.get('tutoria', 0)
+    return (bool(canal) and update.effective_chat.id == canal
+            and update.effective_user is not None
+            and update.effective_user.id == config.MY_CHAT_ID)
+
 async def send_to_channel(bot, domain: str, text: str, fallback_chat_id: int = None):
     chat_id = config.CANALES.get(domain, 0)
     if not chat_id:
@@ -167,8 +174,8 @@ async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if chat_id in pending_expenses:
         del pending_expenses[chat_id]
         limpiados.append("gasto")
-    if chat_id in pending_batch:
-        del pending_batch[chat_id]
+    if config.MY_CHAT_ID in pending_batch:
+        del pending_batch[config.MY_CHAT_ID]
         limpiados.append("notas")
     if limpiados:
         await update.message.reply_text(f"Reset hecho. Limpiado: {', '.join(limpiados)}.")
@@ -212,23 +219,24 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.text:
         return
 
-    canal_tutoria = config.CANALES.get('tutoria', 0)
     es_chat_maestro = update.effective_chat.id == config.MY_CHAT_ID
-    es_canal_tutoria = bool(canal_tutoria) and update.effective_chat.id == canal_tutoria
-
-    if not es_chat_maestro and not es_canal_tutoria:
+    if not es_chat_maestro and not es_grupo_tutoria(update):
         return
 
     text = update.message.text
 
-    # Un "sí" / "no" para notas pendientes vale tanto en el chat maestro como en TUTORIA
+    # En el grupo TUTORIA todo es de tutoría: notas, "sí"/"no" e informes, sin decir "tutoría"
+    if not es_chat_maestro:
+        _, limpio = detectar_canal(text)
+        await context.bot.send_chat_action(update.effective_chat.id, 'typing')
+        response = await tutoria.handle(limpio, config.MY_CHAT_ID)
+        await update.message.reply_text(response)
+        return
+
+    # En el chat maestro, un "sí" / "no" para notas pendientes también vale
     if config.MY_CHAT_ID in pending_batch and tutoria.es_confirmacion(text):
         response = await tutoria.handle(text, config.MY_CHAT_ID)
         await send_to_channel(context.bot, 'tutoria', response, update.effective_chat.id)
-        return
-
-    # El grupo TUTORIA solo sirve para confirmar
-    if es_canal_tutoria:
         return
 
     chat_id = update.effective_chat.id
@@ -288,7 +296,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_to_channel(context.bot, domain, response, update.effective_chat.id)
 
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != config.MY_CHAT_ID:
+    en_tutoria = es_grupo_tutoria(update)
+    if update.effective_chat.id != config.MY_CHAT_ID and not en_tutoria:
         return
     await context.bot.send_chat_action(update.effective_chat.id, 'typing')
     voice = update.message.voice or update.message.audio
@@ -299,6 +308,14 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("No pude transcribir el audio. Intentalo de nuevo.")
         return
     await update.message.reply_text(f"Escuche: {transcription}")
+
+    # En el grupo TUTORIA todo audio es de tutoría y la respuesta se queda ahí
+    if en_tutoria:
+        _, limpio = detectar_canal(transcription)
+        response = await tutoria.handle(limpio, config.MY_CHAT_ID, is_voice=True)
+        await update.message.reply_text(response)
+        return
+
     chat_id = update.effective_chat.id
 
     if chat_id in pending_batch and tutoria.es_confirmacion(transcription):
