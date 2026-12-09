@@ -96,12 +96,26 @@ async def transcribe_voice(bot, file_id: str) -> str | None:
             )
             return r.json()
 
-        data = await asyncio.to_thread(llamar, True)
-        if "text" not in data:
-            logger.warning(f"Groq con pista falló: {data}")
-            data = await asyncio.to_thread(llamar, False)
-        if "text" in data:
-            return data["text"].strip()
+        # Whisper con pista a veces se salta el principio del audio.
+        # Transcribimos con y sin pista y nos quedamos con el texto más completo.
+        res = await asyncio.gather(
+            asyncio.to_thread(llamar, True),
+            asyncio.to_thread(llamar, False),
+            return_exceptions=True,
+        )
+        textos = []
+        for d in res:
+            if isinstance(d, dict) and "text" in d:
+                textos.append(d["text"].strip())
+            else:
+                logger.warning(f"Groq falló: {d}")
+        if textos:
+            def puntos(t):
+                return (len(re.findall(r"\d+", t)), len(t.split()))
+            mejor = max(textos, key=puntos)
+            logger.info(f"Transcripciones: {[puntos(t) for t in textos]}")
+            return mejor
+        data = {"error": "sin texto"}
         logger.error(f"Groq no transcribió: {data}")
         return None
     except Exception as e:
