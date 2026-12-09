@@ -1,225 +1,122 @@
-"""Agente Tutoría."""
-import logging, re
+"""Agente Tutoría: notas por voz o texto → Google Sheets."""
+import asyncio, logging, re
 import gemini as gemini_module
-from integrations.sheets import (
-    list_tabs, parse_grade_command, parse_batch_con_gemini,
-    find_cell, find_student_in_tab, write_grade, write_grades_batch,
-    create_test_column
-)
+import integrations.sheets as sheets
 
 logger = logging.getLogger(__name__)
 
-pending_grades: dict[int, dict] = {}
 pending_batch: dict[int, dict] = {}
+# Se mantienen vacíos por compatibilidad con otros archivos antiguos
+pending_grades: dict[int, dict] = {}
 pending_new_col: dict[int, dict] = {}
 
 SYSTEM = """Eres el asistente de tutoría de Txako, profesor de primaria con 25 alumnos.
 Ayuda con gestión de alumnos, observaciones e informes para familias.
 Responde en español, de forma directa y práctica."""
 
-def looks_like_batch(text: str) -> bool:
-    """
-    Si el texto tiene 3 o más palabras Y 2 o más números → es un batch.
-    Simple y robusto.
-    """
-    numeros = re.findall(r'\b\d+(?:[,\.]\d+)?\b', text)
-    palabras = text.split()
-    logger.info(f"looks_like_batch: {len(numeros)} números, {len(palabras)} palabras — texto: {text[:80]}")
-    return len(numeros) >= 2 and len(palabras) >= 5
+SI = {'si', 'vale', 'ok', 'guarda', 'guardalo', 'confirmo', 'confirmar', 'correcto', 'dale', 'adelante', 'yes'}
+NO = {'no', 'cancela', 'cancelar', 'cancel'}
 
-def looks_like_grade(text: str) -> bool:
-    text_lower = text.lower()
-    has_number = bool(re.search(r'\d', text))
-    grade_words = ['cálculo', 'calculo', 'examen', 'prueba', 'test',
-                   'lectura', 'dictado', 'matematicas', 'matemáticas',
-                   'lengua', 'trimestre', 'nota', 'calificacion', 'problemas']
-    has_keyword = any(k in text_lower for k in grade_words)
-    has_name = len(text.split()) >= 3
-    return (has_number and has_keyword) or (has_number and has_name)
+
+def es_confirmacion(text: str) -> str | None:
+    """'si' / 'no' si el mensaje es una respuesta corta de confirmación; si no, None."""
+    palabras = [sheets.norm(p) for p in re.findall(r'[^\W\d_]+', text)]
+    if not palabras or len(palabras) > 3:
+        return None
+    if palabras[0] in SI:
+        return 'si'
+    if palabras[0] in NO:
+        return 'no'
+    return None
+
 
 async def handle(text: str, chat_id: int, is_voice: bool = False) -> str:
-    text_lower = text.lower().strip()
+    accion = es_confirmacion(text)
+    if chat_id in pending_batch and accion == 'si':
+        return await confirm_batch(chat_id)
+    if chat_id in pending_batch and accion == 'no':
+        del pending_batch[chat_id]
+        return "❌ Cancelado."
 
-    if chat_id in pending_grades:
-        if text_lower in ['si', 'sí', 'yes', 'confirmar', 'ok', 'correcto', 'vale']:
-            return await confirm_grade(chat_id)
-        elif text_lower in ['no', 'cancelar', 'cancel']:
-            return cancel_grade(chat_id)
-
-    if chat_id in pending_batch:
-        if text_lower in ['si', 'sí', 'yes', 'confirmar', 'ok', 'correcto', 'vale']:
-            return await confirm_batch(chat_id)
-        elif text_lower in ['no', 'cancelar', 'cancel']:
-            del pending_batch[chat_id]
-            return "❌ Cancelado."
-
-    if chat_id in pending_new_col:
-        if text_lower in ['si', 'sí', 'yes', 'ok', 'vale', 'crear', 'crea']:
-            return await create_col_and_continue(chat_id)
-        elif text_lower in ['no', 'cancelar', 'cancel']:
-            del pending_new_col[chat_id]
-            return "❌ Cancelado."
-
-    if 'informe' in text_lower or 'familia' in text_lower:
+    low = text.lower()
+    if 'informe' in low or 'familia' in low:
         prompt = SYSTEM + f"\n\nGenera un informe de tutoría profesional y cercano para la familia. Máximo 200 palabras.\n\nTxako dice: {text}"
         return gemini_module.ask(prompt)
 
-    # Batch primero — más palabras y más números
-    if looks_like_batch(text):
-        return await handle_batch(text, chat_id)
+    respuesta = await asyncio.to_thread(preparar_notas, text, chat_id)
+    if respuesta:
+        return respuesta
 
-    if looks_like_grade(text):
-        return await handle_single_grade(text, chat_id)
-
-    prompt = SYSTEM + f"\n\nConsulta: {text}"
-    return gemini_module.ask(prompt)
+    return gemini_module.ask(SYSTEM + f"\n\nConsulta: {text}")
 
 
-async def handle_single_grade(text: str, chat_id: int) -> str:
-    tabs = list_tabs()
+def preparar_notas(text: str, chat_id: int) -> str | None:
+    """Entiende el dictado y deja las notas pendientes de confirmar. None si no son notas."""
+    if not re.search(r'\d', text) and not any(w in text.lower() for w in sheets.NUM_PALABRAS):
+        return None
+
+    tabs = sheets.list_tabs()
     if not tabs:
-        return "❌ No puedo conectar con Google Sheets ahora mismo."
+        return "❌ No puedo conectar con Google Sheets ahora mismo. Prueba /hoja para ver qué falla."
 
-    parsed = parse_grade_command(text, tabs)
-    if not parsed:
-        return "No he entendido bien. Dime por ejemplo:\n*Lucía Martínez, cálculo 22 mayo, 7*"
-
-    cell = find_cell(parsed['pestana'], parsed['alumno'], parsed['prueba'])
-
-    if not cell:
-        alumno_info = find_student_in_tab(parsed['pestana'], parsed['alumno'])
-        if alumno_info:
-            pending_new_col[chat_id] = {
-                'alumno': parsed['alumno'],
-                'prueba': parsed['prueba'],
-                'nota': parsed['nota'],
-                'tab': parsed['pestana'],
-                'row': alumno_info['row'],
-                'student_found': alumno_info['student_found']
-            }
-            return (
-                f"👤 *{alumno_info['student_found']}* encontrado en *{parsed['pestana']}*\n"
-                f"📝 La columna *{parsed['prueba']}* no existe todavía.\n\n"
-                f"¿La creo? *sí* o *no*\n"
-                f"_(Pestañas: " + ", ".join([f"{i+1}={t}" for i, t in enumerate(tabs)]) + ")_"
-            )
-        else:
-            return (
-                f"No encuentro a *{parsed['alumno']}* en *{parsed['pestana']}*.\n"
-                f"Pestañas: " + ", ".join([f"{i+1}={t}" for i, t in enumerate(tabs)])
-                + f"\n\nAñade número al inicio para cambiar pestaña:\n"
-                f"*2 {parsed['alumno']}, {parsed['prueba']}, {parsed['nota']}*"
-            )
-
-    pending_grades[chat_id] = {
-        'tab': cell['tab'],
-        'row': cell['row'],
-        'col': cell['col'],
-        'alumno': cell['student_found'],
-        'prueba': cell['test_found'],
-        'nota': parsed['nota']
-    }
-
-    return (
-        f"📋 Confirma:\n\n"
-        f"👤 *{cell['student_found']}*\n"
-        f"📝 *{cell['test_found']}*\n"
-        f"🗂 *{cell['tab']}*\n"
-        f"🔢 *{parsed['nota']}*\n\n"
-        f"¿Lo guardo? *sí* o *no*"
-    )
-
-
-async def handle_batch(text: str, chat_id: int) -> str:
-    tabs = list_tabs()
-    if not tabs:
-        return "❌ No puedo conectar con Google Sheets ahora mismo."
-
-    result = parse_batch_con_gemini(text, tabs)
-    if not result:
-        return "No he entendido las notas. Intenta de nuevo."
-
-    prueba, tab, grades = result
-
-    from integrations.sheets import get_spreadsheet, find_test_col
+    letra, resto = sheets.quitar_clase(text)
+    tab = sheets.elegir_pestana(letra, tabs)
     try:
-        sh = get_spreadsheet()
-        ws = sh.worksheet(tab)
-        headers = ws.row_values(1)
-        col_idx, _ = find_test_col(headers, prueba)
-    except Exception:
-        col_idx = None
+        headers, alumnos = sheets.leer_alumnos(tab)
+    except Exception as e:
+        logger.error(f"Error leyendo {tab}: {e}")
+        return f"❌ No puedo leer la pestaña {tab}."
+    if not alumnos:
+        return f"No veo alumnos en la pestaña {tab}. Los nombres deben estar en la columna A, desde la fila 2."
 
-    resumen = f"📋 *{prueba}* → pestaña *{tab}*\n\n"
-    for g in grades:
-        resumen += f"• {g['student']}: *{g['grade']}*\n"
+    res = sheets.parse_notas(resto, alumnos)
+    logger.info(f"parse_notas [{tab}] '{resto[:120]}' -> {res}")
+    if res is None:
+        return None
+    if res.get('error'):
+        return f"⚠️ {res['error']}"
+    if not res['prueba']:
+        return "No he oído el nombre de la prueba. Empieza así: tutoría, gramática 15 de mayo, Martín 7..."
 
+    prueba = res['prueba'].upper()
+    notas = res['notas']
+    if not notas:
+        extra = ""
+        if res['no_encontrados']:
+            extra = "\n\nNo reconozco: " + ", ".join(res['no_encontrados'])
+        return f"No he reconocido ningún alumno de {tab}.{extra}\n\nPrueba otra vez, hablando un poco más despacio."
+
+    col_idx, _ = sheets.find_test_col(headers, prueba)
+
+    lineas = [f"📋 {prueba} → {tab}", ""]
+    lineas += [f"• {n['name']}: {n['grade']}" for n in notas]
+    if res['por_orden']:
+        lineas.append("\nℹ️ No he oído nombres: he asignado las notas por orden de lista. Compruébalo.")
+    if res['ambiguos']:
+        lineas.append("\n⚠️ Varios alumnos posibles (no se guardan): " + "; ".join(res['ambiguos']))
+    if res['no_encontrados']:
+        lineas.append("\n⚠️ No encontrados (no se guardan): " + ", ".join(res['no_encontrados']))
+    if res['raras']:
+        lineas.append("\n⚠️ Nota rara (no se guarda): " + ", ".join(res['raras']))
     if col_idx is None:
-        resumen += f"\n⚠️ Columna nueva — se creará automáticamente."
+        lineas.append("\n🆕 La columna es nueva: se creará sola.")
+    lineas.append(f"\n{len(notas)} notas. ¿Lo guardo? sí o no")
 
-    resumen += f"\n\n¿Lo guardo? *sí* o *no*"
-
-    pending_batch[chat_id] = {
-        'tab': tab,
-        'prueba': prueba,
-        'grades': grades,
-        'col_idx': col_idx
-    }
-    return resumen
-
-
-async def confirm_grade(chat_id: int) -> str:
-    pending = pending_grades.get(chat_id)
-    if not pending:
-        return "No hay ninguna nota pendiente."
-    success = write_grade(pending['tab'], pending['row'], pending['col'], pending['nota'])
-    del pending_grades[chat_id]
-    if success:
-        return f"✅ *{pending['alumno']}* → {pending['prueba']} → *{pending['nota']}*"
-    return "❌ Error escribiendo en la hoja."
+    pending_batch[chat_id] = {'tab': tab, 'prueba': prueba, 'notas': notas}
+    return '\n'.join(lineas)
 
 
 async def confirm_batch(chat_id: int) -> str:
-    pending = pending_batch.get(chat_id)
-    if not pending:
+    p = pending_batch.get(chat_id)
+    if not p:
         return "No hay notas pendientes."
-    tab = pending['tab']
-    prueba = pending['prueba']
-    grades = pending['grades']
-    col_idx = pending.get('col_idx')
-    if col_idx is None:
-        col_idx = create_test_column(tab, prueba)
-        if not col_idx:
-            del pending_batch[chat_id]
-            return "❌ Error creando la columna."
-    else:
-        col_idx = col_idx + 1
-    ok, fallos, no_encontrados = write_grades_batch(tab, col_idx, grades)
+    n = await asyncio.to_thread(sheets.guardar_notas, p['tab'], p['prueba'], p['notas'])
+    if n is None:
+        return "❌ No he podido guardar en la hoja. Dime «sí» otra vez para reintentar, o «no» para cancelar."
     del pending_batch[chat_id]
-    msg = f"✅ {ok} notas guardadas en *{tab}* → *{prueba}*"
-    if fallos:
-        msg += f"\n⚠️ No encontrados: {', '.join(no_encontrados)}"
-    return msg
-
-
-async def create_col_and_continue(chat_id: int) -> str:
-    pending = pending_new_col.get(chat_id)
-    if not pending:
-        return "No hay nada pendiente."
-    col = create_test_column(pending['tab'], pending['prueba'])
-    del pending_new_col[chat_id]
-    if not col:
-        return "❌ Error creando la columna."
-    success = write_grade(pending['tab'], pending['row'], col, pending['nota'])
-    if success:
-        return (
-            f"✅ Columna *{pending['prueba']}* creada y nota guardada:\n"
-            f"*{pending['student_found']}* → {pending['prueba']} → *{pending['nota']}*"
-        )
-    return f"✅ Columna *{pending['prueba']}* creada pero error guardando la nota."
+    return f"✅ {n} notas guardadas en {p['tab']} → {p['prueba']}"
 
 
 def cancel_grade(chat_id: int) -> str:
-    if chat_id in pending_grades:
-        del pending_grades[chat_id]
+    pending_batch.pop(chat_id, None)
     return "❌ Cancelado."
